@@ -1,0 +1,63 @@
+#name: fastapi
+
+networks:
+  appnet:
+    driver: bridge
+    name: appnet
+
+services:
+  postgres:
+    networks:
+      - appnet
+    container_name: postgres
+    image: postgres:16-alpine
+    restart: always
+    ports:
+      - '5432:5432'
+    volumes:
+      # Specify a sql script where it will be picked up by entrypoint after postgres done starting up.
+      - ./scripts:/docker-entrypoint-initdb.d:ro
+      # If we want the data for postgres to persist between docker sessions.
+      # - data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_PASSWORD: apppassword
+      POSTGRES_USER: appuser
+      POSTGRES_DB: db
+    healthcheck:  # Check that the DB is ready to accept connections and subsequent tests.
+      test: ["CMD-SHELL", "pg_isready -U appuser -d db -h 0.0.0.0"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+      start_period: 20s   # Initial start period for postgres to spin up.
+
+  fastapi-app:
+    networks:
+      - appnet
+    container_name: fastapi-app
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: development
+      DEBUG: "true"
+      PORT: "8080"
+      # Point to the postgres service (Docker internal DNS)
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: db
+      DB_USER: appuser
+      DB_PASSWORD: apppassword
+    ports:
+      - "8080:8080"
+    volumes:
+      # Mount source code for hot-reload
+      - ./app:/app/app
+      - ./db:/app/db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: >
+      sh -c "
+        uv run uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload
+      "
