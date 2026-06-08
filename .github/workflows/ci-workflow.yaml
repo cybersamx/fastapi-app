@@ -1,0 +1,73 @@
+name: ci-workflow
+
+### Overview ###
+
+# Pull requests → run test + build (no deploy)
+# Push to main  → run test + build + deploy
+#
+# Ideally, the workflow should be invoked by the above triggers. But since this project is a boilerplate, we
+# won't be deploying the code to a cloud provider. So this workflow only focuses on linting and testing. For defaults:
+# full workflow for a real production project, see the sample workflow in /docs.
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Cancel in-progress runs for the same branch / PR when a new commit arrives.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+### Shared environment ###
+
+env:
+  PYTHON_VER: "3.12"
+
+### Jobs ###
+
+jobs:
+
+### 1. Lint and test ###
+  test:
+    name: "Lint and Test"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v6
+
+      - name: "Install uv"
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: latest
+          enable-cache: true        # cache the uv package cache between runs
+
+      # Explicitly install python so that we get the latest minor version
+      - name: "Set up Python ${{ env.PYTHON_VER }}"
+        run: uv python install ${{ env.PYTHON_VER }}
+
+      - name: "Install Python Dependencies"
+        run: uv sync --frozen
+
+      - name: "Lint the Source Code"
+        run: uv run ruff check .
+
+      - name: "Start Postgres Container"
+        run: docker compose -f docker-compose.test.yaml up -d --wait
+
+      - name: "Run tests"
+        run: uv run pytest --tb=short -v --junit-xml=test-results.xml
+
+      - name: "Tear down postgres container"
+        if: always()            # Clean up even when tests fail
+        run: docker compose -f docker-compose.test.yaml down -v
+
+      - name: "Upload test results"
+        if: always()              # Upload even when tests fail
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results
+          path: test-results.xml
+          retention-days: 7

@@ -1,0 +1,276 @@
+name: ci-cd-workflow
+
+### Overview ###
+
+# Pull requests → run test + build (no deploy)
+# Push to main  → run test + build + deploy
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Cancel in-progress runs for the same branch / PR when a new commit arrives.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+### Shared environment ###
+
+env:
+  # Artifact Registry repository (preferred over deprecated GCR).
+  # Format: REGION-docker.pkg.dev/PROJECT/REPO/IMAGE
+  REGION:     us-central1
+  GAR_HOST:   us-central1-docker.pkg.dev
+  GAR_REPO:   cloudrun-api          # Artifact Registry repository name
+  IMAGE_NAME: cloudrun-api          # Docker image name
+  SERVICE:    cloudrun-api          # Cloud Run service name
+  PYTHON_VER: "3.12"
+
+### Jobs ###
+
+jobs:
+
+### 1. Lint and test ###
+
+  test:
+    name: "Test and Build"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v6
+
+      - name: "Install uv"
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: latest
+          enable-cache: true        # cache the uv package cache between runs
+
+      # Explicitly install python so that we get the latest minor version
+      - name: "Set up Python ${{ env.PYTHON_VER }}"
+        run: uv python install ${{ env.PYTHON_VER }}
+
+      - name: "Install dependencies"
+        run: uv sync --frozen
+
+      - name: "Lint the Source Code"
+        run: uv run ruff check .
+
+      - name: "Start Postgres Container"
+        run: docker compose -f docker-compose.test.yaml up -d --wait
+
+      - name: "Run tests"
+        run: uv run pytest --tb=short -v --junit-xml=test-results.xml
+
+      - name: "Tear down postgres container"
+        if: always()            # Clean up even when tests fail
+        run: docker compose -f docker-compose.test.yaml down -v
+
+      - name: "Upload test results"
+        if: always()              # Upload even when tests fail
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results
+          path: test-results.xml
+          retention-days: 7
+
+### 2. Build & push Docker image ###
+
+  build:
+    name: "Build and Push Image"
+    runs-on: ubuntu-latest
+    needs: test             # never build a broken image
+
+    # Only push to Artifact Registry when we have GCP credentials.
+    # On PRs from forks, secrets are not available — build without push.
+    permissions:
+      contents: read
+      id-token: write       # required for Workload Identity Federation
+
+    outputs:
+      image: ${{ steps.meta.outputs.image }}    # full image URI passed to deploy
+      digest: ${{ steps.push.outputs.digest }}  # immutable digest for provenance
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v6
+
+      # Docker layer caching
+      - name: "Set up Docker Buildx"
+        uses: docker/setup-buildx-action@v4
+
+      # Authenticate to GCP (only on push to main; skipped on PRs from forks)
+      - name: "Authenticate to Google Cloud"
+        id: auth
+        # Skip auth if the secret is not available (fork PRs)
+        if: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER != '' }}
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account:            ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          token_format:               access_token
+
+      - name: "Log in to Artifact Registry"
+        if: steps.auth.outcome == 'success'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.GAR_HOST }}
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      # Image metadata (tags & labels) ###
+      - name: "Extract image metadata"
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.GAR_HOST }}/${{ secrets.GCP_PROJECT_ID }}/${{ env.GAR_REPO }}/${{ env.IMAGE_NAME }}
+          tags: |
+            # Tag with full git SHA on every build
+            type=sha,format=long,prefix=sha-
+            # Tag branch name (main → "main", feature/x → "feature-x")
+            type=ref,event=branch
+            # Tag PR number on pull requests
+            type=ref,event=pr
+            # Tag semver releases (v1.2.3 → "1.2.3", "1.2", "1")
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            # "latest" only on main branch
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+          labels: |
+            org.opencontainers.image.title=CloudRun API
+            org.opencontainers.image.description=FastAPI REST API deployed on Google Cloud Run
+            org.opencontainers.image.vendor=${{ github.repository_owner }}
+
+      # Build (and push if authenticated)
+      - name: "Build and push"
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: ${{ steps.auth.outcome == 'success' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Inline cache: embed cache metadata in the image layers
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+          # Build provenance attestation (SLSA level 1)
+          provenance: true
+          sbom: true
+
+      - name: "Build summary"
+        run: |
+          echo "### 🐳 Docker Build" >> $GITHUB_STEP_SUMMARY
+          echo "| | |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| **Image** | \`${{ steps.meta.outputs.image }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Digest** | \`${{ steps.push.outputs.digest }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Tags** | $(echo '${{ steps.meta.outputs.tags }}' | tr '\n' ' ') |" >> $GITHUB_STEP_SUMMARY
+
+### 3. Deploy to Cloud Run ###
+
+  deploy:
+    name: "Deploy to Cloud Run"
+    runs-on: ubuntu-latest
+    needs: build
+
+    # Only deploy from the main branch; never from PRs.
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    # Require manual approval for production deployments.
+    # Create a "production" environment in GitHub → Settings → Environments
+    # and add required reviewers there.
+    environment:
+      name: production
+      url:  ${{ steps.deploy.outputs.url }}
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v6
+
+      - name: "Authenticate to Google Cloud"
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account:            ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: "Set up Cloud SDK"
+        uses: google-github-actions/setup-gcloud@v3
+
+      # Deploy new revision (no traffic yet)
+      - name: "Deploy new revision"
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v3
+        with:
+          service: ${{ env.SERVICE }}
+          region:  ${{ env.REGION }}
+          image:   ${{ env.GAR_HOST }}/${{ secrets.GCP_PROJECT_ID }}/${{ env.GAR_REPO }}/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+          # Deploy as a new revision with 0% traffic first (smoke-test before cutover)
+          no_traffic: true
+          env_vars: |
+            ENVIRONMENT=production
+            PORT=8080
+            DEBUG=false
+          secrets: |
+            DB_PASSWORD=db-password:latest
+            CLOUD_SQL_INSTANCE=cloud-sql-instance:latest
+          flags: |
+            --cpu=1
+            --memory=512Mi
+            --concurrency=80
+            --min-instances=0
+            --max-instances=10
+            --timeout=30
+            --add-cloudsql-instances=${{ secrets.CLOUD_SQL_INSTANCE }}
+            --service-account=${{ secrets.GCP_SERVICE_ACCOUNT }}
+            --ingress=all
+
+      # Smoke-test the new revision before routing live traffic
+      - name: "Smoke test new revision"
+        env:
+          REVISION_URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          echo "Smoke-testing revision at $REVISION_URL"
+          # Hit /health up to 5 times with 3s back-off; fail fast on bad status.
+          for i in 1 2 3 4 5; do
+            STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+              -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
+              "$REVISION_URL/health" 2>/dev/null || echo "000")
+            echo "Attempt $i → HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              echo "✓ Health check passed"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "✗ Health check failed after 5 attempts — rolling back"
+          exit 1
+
+      ### Shift 100% of traffic to the new revision ###
+      - name: "Route traffic to new revision"
+        run: |
+          gcloud run services update-traffic "${{ env.SERVICE }}" \
+            --region "${{ env.REGION }}" \
+            --to-latest
+
+      ### Deployment summary ###
+      - name: "Deployment summary"
+        run: |
+          SERVICE_URL=$(gcloud run services describe "${{ env.SERVICE }}" \
+            --region "${{ env.REGION }}" \
+            --format "value(status.url)")
+
+          echo "### 🚀 Deployed to Cloud Run" >> $GITHUB_STEP_SUMMARY
+          echo "| | |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| **Service** | \`${{ env.SERVICE }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Region** | \`${{ env.REGION }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **URL** | $SERVICE_URL |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Image** | \`sha-${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Commit** | ${{ github.sha }} |" >> $GITHUB_STEP_SUMMARY
