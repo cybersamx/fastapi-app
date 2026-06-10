@@ -43,7 +43,7 @@ class LocationUpdate(BaseModel):
 
 
 class Location(LocationBase):
-    id: str
+    id: str = Field(min_length=1, max_length=36)
 
 
 class LocationListResponse(BaseModel):

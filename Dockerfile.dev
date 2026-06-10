@@ -11,7 +11,6 @@ RUN uv sync --frozen
 
 # Copy the project
 COPY ./app  /app
-COPY ./db   /db
 COPY main.py /
 
 ENV PYTHONUNBUFFERED=1 \

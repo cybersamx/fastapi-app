@@ -12,7 +12,6 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 # Copy the project
 COPY ./app /app
-COPY ./db  /db
 COPY main.py /
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────

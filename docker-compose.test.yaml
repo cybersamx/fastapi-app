@@ -12,8 +12,15 @@
 #
 # Or just: make test   (handles all three steps)
 
+networks:
+  testnet:
+    driver: bridge
+    name: testnet
+
 services:
   postgres-test:
+    networks:
+      - testnet
     container_name: postgres-test
     image: postgres:16-alpine
     restart: always
