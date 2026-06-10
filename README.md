@@ -66,7 +66,7 @@ Do this to develop the app. The setup is configured to automatically reload when
    
 ### Run the Tests
 
-In the age of containers, it makes sense to run the tests against a actual database, than to mock a database setup, thereby providing a much precise test result and coverage. This project spin up a postgres container that can be used by the tests for testing against the database.
+In the age of containers, it makes sense to run the tests against an actual database rather than mock a database setup, thereby providing much more precise test results and coverage. This project spins up a postgres container that can be used by the tests for testing against the database.
 
 1. Start the test run. This will spin up a postgres container, run the tests, and tear down the postgres container after the tests are done.
 
